@@ -4,7 +4,7 @@ use apalis_core::{
     task::{Task, builder::TaskBuilder, metadata::Metadata, task_id::GenerateId},
 };
 use futures_util::{
-    FutureExt, Sink, SinkExt,
+    FutureExt, Sink,
     future::{BoxFuture, err},
 };
 use serde::Serialize;
@@ -108,7 +108,11 @@ where
         let Some(svc) = self.services.get_mut(&idx) else {
             return err(WorkflowContextError::UnknownStep(idx).into()).boxed();
         };
-        let step_ctx: StepContext<B> = StepContext::new(self.backend.clone(), idx, has_next);
+        let mut step_ctx: StepContext<B> = StepContext::new(self.backend.clone(), idx, has_next);
+        step_ctx.deferred = req
+            .data()
+            .get::<apalis_core::backend::persistence::DeferredTasks<B::Compact>>()
+            .cloned();
 
         req.inject_data(step_ctx);
 
@@ -149,7 +153,7 @@ where
                 step_index: ctx.current_step + 1,
             })
             .build();
-            ctx.backend.send(task).await?;
+            ctx.enqueue(task).await?;
             Ok(GoTo::Next(StepResponse {
                 result: to_value(&next).map_err(|e| TaskSinkError::CodecError(e.into()))?,
                 next_task_id: Some(task_id),
@@ -167,7 +171,7 @@ where
                 step_index: ctx.current_step + 1,
             })
             .build();
-            ctx.backend.send(task).await?;
+            ctx.enqueue(task).await?;
             Ok(GoTo::DelayFor(
                 delay,
                 StepResponse {

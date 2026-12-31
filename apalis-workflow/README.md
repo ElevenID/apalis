@@ -146,3 +146,25 @@ You can track your workflows using [apalis-board](https://github.com/apalis-dev/
 ## License
 
 Licensed under MIT or Apache-2.0.
+
+### Atomic successor scheduling (optional backend capability)
+
+A durable backend can attach a fresh `DeferredCompletion` and typed
+`DeferredTasks<Compact>` extension to every claimed task. All built-in
+sequential combinators and graph successor/fan-out paths stage their children
+in that buffer rather than submitting them immediately. The persistence layer
+emits a fenced completion event containing the batch only after a successful
+parent result. The backend must atomically acknowledge that claim and insert
+all successors into the parent's queue; a stale claim, failed parent, or
+transaction rollback must release no children.
+
+This is an additive opt-in capability. Backends without the staging extension
+continue to send directly and do not gain an atomic transition guarantee.
+Result persistence must be enabled. Workflow-generated successor metadata,
+identity, timing, priority and retry options are carried in the batch;
+backend-specific runtime extensions and cross-queue transitions are out of
+scope. The atomic boundary covers queue transitions, not arbitrary external
+side effects: node handlers still need their own idempotency.
+
+The capability does not introduce a workflow-instance registry or generalized
+durable joins for arbitrary dynamically defined graphs.

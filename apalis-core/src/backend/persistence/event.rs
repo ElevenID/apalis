@@ -1,3 +1,4 @@
+use super::DeferredTask;
 use crate::{backend::TaskResult, task::task_id::TaskId};
 
 /// An opaque, backend-generated identity for a single task claim.
@@ -68,5 +69,15 @@ pub enum TaskEvent<Res> {
         task_id: TaskId,
         /// The backend-generated claim identity.
         claim_token: ClaimToken,
+    },
+    /// Atomically complete a fenced claim and insert its entire successor batch.
+    /// A failed/stale/expired claim must not insert any successors.
+    CompleteClaimedWithSuccessors {
+        /// Successful outcome of this execution.
+        result: TaskResult<Res>,
+        /// The backend-generated claim identity.
+        claim_token: ClaimToken,
+        /// Children to insert in the same transaction and queue.
+        successors: Vec<DeferredTask>,
     },
 }

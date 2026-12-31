@@ -1,7 +1,7 @@
 use std::{marker::PhantomData, task::Context};
 
 use apalis_core::{
-    backend::{Backend, BackendConfig, TaskSinkError, WireFormatBackend, codec::Codec},
+    backend::{Backend, BackendConfig, WireFormatBackend, codec::Codec},
     error::BoxDynError,
     task::task_fn::{TaskFn, task_fn},
     task::{
@@ -11,7 +11,7 @@ use apalis_core::{
         task_id::GenerateId,
     },
 };
-use futures_util::{FutureExt, Sink, SinkExt, future::BoxFuture};
+use futures_util::{FutureExt, Sink, future::BoxFuture};
 use serde::{Deserialize, Serialize};
 use serde_json::to_value;
 use tower::Service;
@@ -200,10 +200,7 @@ where
                     .task_id(task_id.clone())
                     .metadata(&FoldState::Collection)
                     .build();
-                ctx.backend
-                    .send(task)
-                    .await
-                    .map_err(TaskSinkError::PushError)?;
+                ctx.enqueue(task).await?;
                 Ok(GoTo::Next(StepResponse {
                     result: to_value(Init::default())?,
                     next_task_id: Some(task_id),
@@ -230,10 +227,7 @@ where
                                 step_index: ctx.current_step + 1,
                             })
                             .build();
-                        ctx.backend
-                            .send(next_step)
-                            .await
-                            .map_err(TaskSinkError::PushError)?;
+                        ctx.enqueue(next_step).await?;
                         Ok(GoTo::Break(StepResponse {
                             result: to_value(&response)?,
                             next_task_id: Some(task_id),
@@ -254,10 +248,7 @@ where
                             })
                             .metadata(&FoldState::Collection)
                             .build();
-                        ctx.backend
-                            .send(steps)
-                            .await
-                            .map_err(TaskSinkError::PushError)?;
+                        ctx.enqueue(steps).await?;
                         Ok(GoTo::Next(StepResponse {
                             result,
                             next_task_id: Some(task_id),

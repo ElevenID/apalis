@@ -22,6 +22,8 @@ mod event;
 mod service;
 mod sink;
 mod state;
+mod successors;
+pub use successors::{DeferredCompletion, DeferredTask, DeferredTasks};
 
 /// Persistence layer for registering workers, maintaining their liveness,
 /// fetching work, recovering abandoned tasks, and handling task events.
