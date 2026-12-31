@@ -13,7 +13,7 @@ use apalis_core::{
         task_id::{GenerateId, TaskId},
     },
 };
-use futures_util::{FutureExt, Sink, SinkExt, StreamExt, future::BoxFuture};
+use futures_util::{FutureExt, Sink, StreamExt, future::BoxFuture};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{from_value, to_value};
 use tower::Service;
@@ -316,7 +316,7 @@ where
                             .task_id(task_id.clone())
                             .metadata(&FilterState::SingleStep)
                             .build();
-                        ctx.backend.send(task).await?;
+                        ctx.enqueue(task).await?;
 
                         task_ids.push(task_id);
                     }
@@ -330,7 +330,7 @@ where
                         .metadata(&FilterState::Collector)
                         .build();
 
-                    ctx.backend.send(task).await?;
+                    ctx.enqueue(task).await?;
 
                     Ok(GoTo::Done)
                 }
@@ -355,13 +355,26 @@ where
                 // Handle collector state
                 async move {
                     let filter_ctx: FilterContext = Metadata::extract(request.metadata())?;
-                    let res: Vec<Output> = ctx
-                        .backend
-                        .wait_for(filter_ctx.task_ids)
-                        .collect::<Vec<_>>()
-                        .await
-                        .into_iter()
-                        .collect::<Result<Vec<_>, _>>()?
+                    let ids = filter_ctx.task_ids;
+                    let results = if ctx.deferred.is_some() {
+                        let results = ctx.backend.check_status(ids.clone()).await?;
+                        if results.len() != ids.len() {
+                            return Err(apalis_core::error::RetryAfterError::new(
+                                "workflow dependencies pending",
+                                std::time::Duration::from_millis(500),
+                            )
+                            .into());
+                        }
+                        results
+                    } else {
+                        ctx.backend
+                            .wait_for(ids)
+                            .collect::<Vec<_>>()
+                            .await
+                            .into_iter()
+                            .collect::<Result<Vec<_>, _>>()?
+                    };
+                    let res: Vec<Output> = results
                         .into_iter()
                         .filter_map(|res| {
                             let res = res.take().ok();

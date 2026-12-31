@@ -5,7 +5,6 @@ use apalis_core::{
     error::BoxDynError,
     task::{Task, builder::TaskBuilder, task_id::GenerateId},
 };
-use futures_util::SinkExt;
 use futures_util::{FutureExt, Sink, future::BoxFuture};
 use serde_json::to_value;
 use tower::Service;
@@ -216,11 +215,7 @@ where
                 })
                 .run_after(delay_duration)
                 .build();
-            step_context
-                .backend
-                .send(task)
-                .await
-                .map_err(|e| BoxDynError::from(e))?;
+            step_context.enqueue(task).await?;
             Ok(GoTo::DelayFor(
                 delay_duration,
                 StepResponse {

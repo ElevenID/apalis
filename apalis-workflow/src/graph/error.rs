@@ -32,6 +32,10 @@ pub enum GraphFlowError {
     #[error("Metadata error: {0}")]
     Metadata(#[source] BoxDynError),
 
+    /// Dependencies are pending; release the worker slot and retry later.
+    #[error(transparent)]
+    RetryAfter(#[from] apalis_core::error::RetryAfterError),
+
     /// An error indicating that dependencies are not ready.
     #[error("Dependencies not ready")]
     DependenciesNotReady,

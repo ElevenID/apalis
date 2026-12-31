@@ -5,7 +5,7 @@ use std::str::FromStr;
 use std::task::Context;
 
 use apalis_core::backend::codec::Codec;
-use apalis_core::backend::{BackendConfig, TaskSinkError, WireFormatBackend};
+use apalis_core::backend::{BackendConfig, WireFormatBackend};
 use apalis_core::error::BoxDynError;
 use apalis_core::task::builder::TaskBuilder;
 use apalis_core::task::metadata::{Metadata, MetadataError, MetadataStore};
@@ -13,7 +13,7 @@ use apalis_core::task::task_fn::{TaskFn, task_fn};
 use apalis_core::task::task_id::{GenerateId, TaskId};
 use apalis_core::{backend::Backend, task::Task};
 use futures_util::future::BoxFuture;
-use futures_util::{FutureExt, Sink, SinkExt};
+use futures_util::{FutureExt, Sink};
 use serde::{Deserialize, Serialize};
 use serde_json::to_value;
 use tower::Service;
@@ -151,10 +151,7 @@ where
                             step_index: ctx.current_step + 1,
                         })
                         .build();
-                    ctx.backend
-                        .send(next_step)
-                        .await
-                        .map_err(TaskSinkError::PushError)?;
+                    ctx.enqueue(next_step).await?;
                     GoTo::Next(StepResponse {
                         result: to_value(&res)?,
                         next_task_id: Some(task_id),
@@ -177,10 +174,7 @@ where
                                 prev_task_id,
                             })
                             .build();
-                    ctx.backend
-                        .send(next_step)
-                        .await
-                        .map_err(TaskSinkError::PushError)?;
+                    ctx.enqueue(next_step).await?;
                     GoTo::Break(StepResponse {
                         result: to_value(&None::<Res>)?,
                         next_task_id: Some(task_id),

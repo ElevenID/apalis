@@ -1,8 +1,11 @@
 use std::num::ParseIntError;
 
 use apalis_core::{
-    backend::WireFormatBackend,
-    task::metadata::{Metadata, MetadataError, MetadataStore},
+    backend::{TaskSinkError, WireFormatBackend, persistence::DeferredTasks},
+    task::{
+        Task,
+        metadata::{Metadata, MetadataError, MetadataStore},
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +21,7 @@ where
     pub backend: B,
     /// Indicates if there is a next step
     pub has_next: bool,
+    pub(crate) deferred: Option<DeferredTasks<B::Compact>>,
 }
 
 impl<B> Clone for StepContext<B>
@@ -29,6 +33,7 @@ where
             current_step: self.current_step,
             backend: self.backend.clone(),
             has_next: self.has_next,
+            deferred: self.deferred.clone(),
         }
     }
 }
@@ -42,6 +47,27 @@ where
             current_step: idx,
             backend,
             has_next,
+            deferred: None,
+        }
+    }
+}
+
+impl<B, Err> StepContext<B>
+where
+    B: WireFormatBackend + futures_sink::Sink<Task<B::Compact>, Error = Err> + Unpin,
+{
+    pub(crate) async fn enqueue(
+        &mut self,
+        task: Task<B::Compact>,
+    ) -> Result<(), TaskSinkError<Err>> {
+        use futures_util::SinkExt;
+        if let Some(stager) = &self.deferred {
+            stager.stage(task).map_err(TaskSinkError::CodecError)
+        } else {
+            self.backend
+                .send(task)
+                .await
+                .map_err(TaskSinkError::PushError)
         }
     }
 }

@@ -205,6 +205,10 @@ where
         let mut graph = self.graph.clone();
         let mut backend = self.backend.clone();
 
+        let deferred = req
+            .data()
+            .get::<apalis_core::backend::persistence::DeferredTasks<Compact>>()
+            .cloned();
         req.inject_data(codec); // Inject codec
 
         async move {
@@ -309,13 +313,29 @@ where
                             "designated_fan_in_handler: Waiting for other dependencies",
                         );
 
-                        let results = backend
-                            .wait_for(dependency_task_ids.values().cloned().collect::<Vec<_>>())
-                            .collect::<Vec<_>>()
-                            .await
-                            .into_iter()
-                            .collect::<Result<Vec<_>, _>>()
-                            .map_err(|e| GraphFlowError::Backend(e.into()))?;
+                        let ids = dependency_task_ids.values().cloned().collect::<Vec<_>>();
+                        let results = if deferred.is_some() {
+                            let results = backend
+                                .check_status(ids.clone())
+                                .await
+                                .map_err(|e| GraphFlowError::Backend(e.into()))?;
+                            if results.len() != ids.len() {
+                                return Err(apalis_core::error::RetryAfterError::new(
+                                    "workflow dependencies pending",
+                                    std::time::Duration::from_millis(500),
+                                )
+                                .into());
+                            }
+                            results
+                        } else {
+                            backend
+                                .wait_for(ids)
+                                .collect::<Vec<_>>()
+                                .await
+                                .into_iter()
+                                .collect::<Result<Vec<_>, _>>()
+                                .map_err(|e| GraphFlowError::Backend(e.into()))?
+                        };
 
                         #[cfg(feature = "tracing")]
                         tracing::debug!(
@@ -421,6 +441,7 @@ where
                         &start_nodes,
                         &GraphFlowContext::new(req.task_id().cloned()),
                         &req.args,
+                        deferred.as_ref(),
                     )
                     .await?;
                     return Ok(GraphNodeResponse::EntryFanOut {
@@ -458,10 +479,14 @@ where
                         .metadata(&new_context)
                         .build();
 
-                    backend
-                        .send(task)
-                        .await
-                        .map_err(|e| GraphFlowError::Backend(e.into()))?;
+                    if let Some(stager) = &deferred {
+                        stager.stage(task).map_err(GraphFlowError::Backend)?;
+                    } else {
+                        backend
+                            .send(task)
+                            .await
+                            .map_err(|e| GraphFlowError::Backend(e.into()))?;
+                    }
                 }
                 _ => {
                     // Multiple outgoing nodes, fan out
@@ -470,9 +495,14 @@ where
                     new_context.current_position += 1;
                     new_context.is_initial = false;
 
-                    let next_task_ids =
-                        fan_out_next_nodes(&backend, outgoing_nodes, &new_context, &compact)
-                            .await?;
+                    let next_task_ids = fan_out_next_nodes(
+                        &backend,
+                        outgoing_nodes,
+                        &new_context,
+                        &compact,
+                        deferred.as_ref(),
+                    )
+                    .await?;
                     return Ok(GraphNodeResponse::FanOut {
                         response,
                         node_task_ids: next_task_ids,
@@ -490,6 +520,7 @@ async fn fan_out_next_nodes<B, Err, CdcErr>(
     outgoing_nodes: Vec<NodeIndex>,
     context: &GraphFlowContext,
     input: &B::Compact,
+    deferred: Option<&apalis_core::backend::persistence::DeferredTasks<B::Compact>>,
 ) -> Result<HashMap<NodeIndex, TaskId>, GraphFlowError>
 where
     B::Id: GenerateId + Send + Sync + 'static + PartialEq,
@@ -526,6 +557,10 @@ where
                 root_task_id: context.root_task_id.clone(),
             })
             .build();
+        if let Some(stager) = deferred {
+            stager.stage(task).map_err(GraphFlowError::Backend)?;
+            continue;
+        }
         let mut b = backend.clone();
         enqueue_futures.push(
             async move {
@@ -546,6 +581,7 @@ async fn fan_out_entry_nodes<B, Err, CdcErr>(
     start_nodes: &[NodeIndex],
     context: &GraphFlowContext,
     input: &B::Compact,
+    deferred: Option<&apalis_core::backend::persistence::DeferredTasks<B::Compact>>,
 ) -> Result<HashMap<NodeIndex, TaskId>, GraphFlowError>
 where
     B::Id: GenerateId + Send + Sync + 'static + PartialEq + Debug,
@@ -590,6 +626,10 @@ where
                 root_task_id: context.root_task_id.clone(),
             })
             .build();
+        if let Some(stager) = deferred {
+            stager.stage(task).map_err(GraphFlowError::Backend)?;
+            continue;
+        }
         let mut b = backend.clone();
         enqueue_futures.push(
             async move {

@@ -9,7 +9,10 @@ use crate::{
     backend::{
         TaskResult,
         codec::Codec,
-        persistence::event::{ClaimToken, TaskEvent},
+        persistence::{
+            DeferredCompletion,
+            event::{ClaimToken, TaskEvent},
+        },
     },
     error::BoxDynError,
     task::Task,
@@ -127,6 +130,7 @@ where
         let mut sender = self.sender.clone();
         let ctx = req.ctx().clone();
         let claim_token = ctx.data().get::<ClaimToken>().cloned();
+        let deferred = ctx.data().get::<DeferredCompletion>().cloned();
         let fut = self.inner.call(req);
         let codec = self.codec.clone();
         let should_ack = self.should_ack;
@@ -161,15 +165,42 @@ where
                     result,
                     status,
                 };
-                sender
-                    .send(match claim_token {
-                        Some(claim_token) => TaskEvent::CompleteClaimed {
+                let successors = deferred
+                    .as_ref()
+                    .map(DeferredCompletion::take)
+                    .transpose()?
+                    .unwrap_or_default();
+                // Only successful parent execution and successful encoding may release children.
+                let event = match (claim_token, successors.is_empty()) {
+                    (Some(claim_token), false)
+                        if result.status == crate::task::status::Status::Done
+                            && result.result.is_ok() =>
+                    {
+                        TaskEvent::CompleteClaimedWithSuccessors {
                             result,
                             claim_token,
-                        },
-                        None => TaskEvent::Complete(result),
-                    })
-                    .await?;
+                            successors,
+                        }
+                    }
+                    (Some(claim_token), _) => {
+                        let mut result = result;
+                        if !successors.is_empty()
+                            && result.status == crate::task::status::Status::Done
+                            && result.result.is_err()
+                        {
+                            result.status = crate::task::status::Status::Failed;
+                        }
+                        TaskEvent::CompleteClaimed {
+                            result,
+                            claim_token,
+                        }
+                    }
+                    (None, true) => TaskEvent::Complete(result),
+                    (None, false) => {
+                        return Err("deferred successors require a fenced claim".into());
+                    }
+                };
+                sender.send(event).await?;
             }
             res
         }
@@ -196,6 +227,54 @@ mod tests {
         }
         fn decode(&self, value: &u32) -> Result<u32, Infallible> {
             Ok(*value)
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_batch_is_only_emitted_on_successful_fenced_completion() {
+        use crate::backend::persistence::DeferredTasks;
+        use crate::task::status::Status;
+        for success in [true, false] {
+            let (tx, mut rx) = mpsc::channel(4);
+            let layer = TaskPersistLayer::new(tx, Identity).persist_results(true);
+            let service = layer.layer(service_fn(move |task: Task<u32>| async move {
+                task.data().get::<DeferredTasks<u32>>().unwrap().stage(
+                    TaskBuilder::new(7u32)
+                        .task_id(TaskId::from_string("child"))
+                        .build(),
+                )?;
+                // Unit service stands in for the inner worker lifecycle middleware.
+                task.ctx().raw_status().store(if success {
+                    Status::Done
+                } else {
+                    Status::Failed
+                });
+                if success {
+                    Ok(task.args)
+                } else {
+                    Err::<u32, BoxDynError>("failed".into())
+                }
+            }));
+            let deferred = DeferredCompletion::default();
+            let stager = deferred.stager(|v: u32| Ok(v.to_be_bytes().to_vec()));
+            let task = TaskBuilder::new(42u32)
+                .task_id(TaskId::from_string("parent"))
+                .data(ClaimToken("claim".into()))
+                .data(deferred)
+                .data(stager)
+                .build();
+            let result = service.oneshot(task).await;
+            assert_eq!(result.is_ok(), success);
+            match rx.next().await.unwrap() {
+                TaskEvent::CompleteClaimedWithSuccessors { successors, .. } if success => {
+                    assert_eq!(successors.len(), 1);
+                    assert_eq!(successors[0].args, 7u32.to_be_bytes());
+                }
+                TaskEvent::CompleteClaimed { result, .. } if !success => {
+                    assert!(result.result.is_err())
+                }
+                event => panic!("unexpected completion: {event:?}"),
+            }
         }
     }
 
