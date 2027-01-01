@@ -119,3 +119,74 @@ impl Metadata for WorkflowContext {
         Ok(())
     }
 }
+
+impl WorkflowContext {
+    /// Resolve a linear workflow's current edge and the context for its successor.
+    /// A sequence of N states has N-1 executable edges. A terminal state cannot
+    /// be dispatched, and the last edge returns no successor.
+    pub fn linear_transition<'a, T>(
+        &self,
+        states: &'a [T],
+    ) -> Result<(&'a T, &'a T, Option<Self>), WorkflowContextError> {
+        let i = self.step_index;
+        let [from, to, rest @ ..] = states.get(i..).unwrap_or_default() else {
+            return Err(WorkflowContextError::UnknownStep(i));
+        };
+        Ok((
+            from,
+            to,
+            (!rest.is_empty()).then_some(Self { step_index: i + 1 }),
+        ))
+    }
+
+    /// Prepare a byte-encoded step for transactional persistence without a sink write.
+    pub fn deferred_task(
+        &self,
+        task_id: apalis_core::task::task_id::TaskId,
+        args: Vec<u8>,
+    ) -> Result<apalis_core::backend::persistence::DeferredTask, WorkflowContextError> {
+        let mut metadata = MetadataStore::new();
+        self.inject(&mut metadata)?;
+        Ok(apalis_core::backend::persistence::DeferredTask {
+            task_id,
+            args,
+            metadata,
+            run_at: None,
+            max_attempts: None,
+            priority: None,
+            idempotency_key: None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod linear_tests {
+    use super::*;
+
+    #[test]
+    fn linear_edges_resume_from_persisted_metadata_and_stop_at_terminal() {
+        let states = ["a", "b", "c"];
+        let (from, to, next) = WorkflowContext::default()
+            .linear_transition(&states)
+            .unwrap();
+        assert_eq!((*from, *to), ("a", "b"));
+        let task = next
+            .unwrap()
+            .deferred_task(
+                apalis_core::task::task_id::TaskId::from_string("id"),
+                vec![],
+            )
+            .unwrap();
+        let restored = WorkflowContext::extract(&task.metadata).unwrap();
+        let (from, to, next) = restored.linear_transition(&states).unwrap();
+        assert_eq!((*from, *to), ("b", "c"));
+        assert!(next.is_none());
+        for step_index in [2, usize::MAX] {
+            assert!(
+                WorkflowContext { step_index }
+                    .linear_transition(&states)
+                    .is_err()
+            );
+        }
+    }
+}
